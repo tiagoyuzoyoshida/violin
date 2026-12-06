@@ -1,9 +1,9 @@
 [package]
 name = "violin"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 license = "MIT"
-description = "An opinionated, lightweight Spotify TUI for Linux"
+description = "A lightweight, keyboard-driven Spotify TUI for Linux"
 repository = "https://github.com/tiagoyuzoyoshida/violin"
 homepage = "https://github.com/tiagoyuzoyoshida/violin"
 readme = "README.md"

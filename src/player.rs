@@ -31,6 +31,7 @@ const WS_PORT_POLL_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_PORT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const AUTH_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const PENDING_PLAY_SYNC_GRACE: Duration = Duration::from_secs(5);
+const POST_TRACK_END_SYNC_GRACE: Duration = Duration::from_secs(2);
 
 const SOLOIST_BIN_NAME: &str = "soloist";
 const SOLOIST_DATA_DIR_NAME: &str = "data";
@@ -465,6 +466,14 @@ pub fn should_suppress_stale_sync(
     now.saturating_duration_since(*since) < PENDING_PLAY_SYNC_GRACE && synced_track_uri != expected
 }
 
+/// Returns `true` when a `TrackSynced` event arrives within the 2s grace window after `TrackEnded`.
+pub fn should_suppress_post_end_sync(track_ended_at: Option<Instant>, now: Instant) -> bool {
+    let Some(since) = track_ended_at else {
+        return false;
+    };
+    now.saturating_duration_since(since) < POST_TRACK_END_SYNC_GRACE
+}
+
 fn playback_state_item_uri(raw: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     if value.get("type")?.as_str()? != "playback_state" {
@@ -487,6 +496,7 @@ pub async fn run_player_worker(
     let mut active: Option<ActiveSoloist> = None;
     let mut active_track_uri: Option<String> = None;
     let mut pending_play_uri: Option<(String, Instant)> = None;
+    let mut track_ended_at: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -520,12 +530,14 @@ pub async fn run_player_worker(
                             let track_uri = format!("spotify:track:{}", track.id.as_str());
                             active_track_uri = Some(track_uri.clone());
                             pending_play_uri = Some((track_uri, Instant::now()));
+                            track_ended_at = None;
                             if let Some(ap) = active.as_mut()
                                 && let Err(err) = ap.ws.send(Message::Text(json.into())).await
                             {
                                 active = None;
                                 active_track_uri = None;
                                 pending_play_uri = None;
+                                track_ended_at = None;
                                 if event_tx
                                     .send(AppEvent::PlaybackFailed(format!(
                                         "Spotify Soloist WebSocket send failed: {err}"
@@ -543,6 +555,7 @@ pub async fn run_player_worker(
                                 active = None;
                                 active_track_uri = None;
                                 pending_play_uri = None;
+                                track_ended_at = None;
                                 if event_tx
                                     .send(AppEvent::PlaybackFailed(format!(
                                         "Spotify Soloist WebSocket send failed: {err}"
@@ -556,6 +569,7 @@ pub async fn run_player_worker(
                             if matches!(cmd, Command::StopPlayback) {
                                 active_track_uri = None;
                                 pending_play_uri = None;
+                                track_ended_at = None;
                             }
                         }
                     }
@@ -574,17 +588,21 @@ pub async fn run_player_worker(
                             match &ev {
                                 AppEvent::TrackEnded => {
                                     active_track_uri = None;
+                                    track_ended_at = Some(Instant::now());
                                 }
                                 AppEvent::TrackSynced { track, .. } => {
                                     let synced_uri =
                                         format!("spotify:track:{}", track.id.as_str());
+                                    let now = Instant::now();
                                     if should_suppress_stale_sync(
                                         &pending_play_uri,
-                                        Instant::now(),
+                                        now,
                                         &synced_uri,
-                                    ) {
+                                    ) || should_suppress_post_end_sync(track_ended_at, now)
+                                    {
                                         continue;
                                     }
+                                    track_ended_at = None;
                                     pending_play_uri = None;
                                     active_track_uri = Some(synced_uri);
                                 }
@@ -597,6 +615,7 @@ pub async fn run_player_worker(
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                         active = None;
+                        track_ended_at = None;
                     }
                     Some(Ok(_)) => {}
                 }
@@ -1519,6 +1538,25 @@ mod tests {
             &None,
             now + Duration::from_secs(1),
             "spotify:track:stale"
+        ));
+    }
+
+    #[test]
+    fn should_suppress_post_end_sync_respects_grace_window() {
+        let now = Instant::now();
+
+        assert!(!should_suppress_post_end_sync(None, now));
+        assert!(should_suppress_post_end_sync(
+            Some(now),
+            now + Duration::from_secs(1)
+        ));
+        assert!(!should_suppress_post_end_sync(
+            Some(now),
+            now + Duration::from_secs(2)
+        ));
+        assert!(!should_suppress_post_end_sync(
+            Some(now),
+            now + Duration::from_secs(3)
         ));
     }
 }

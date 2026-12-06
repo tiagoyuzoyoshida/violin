@@ -16,6 +16,7 @@ const VOLUME_STEP: u8 = 5;
 const SEEK_STEP: Duration = Duration::from_secs(5);
 /// Upcoming tracks shown (and kept filled) outside a collection: now playing + 19 = 20 rows, matching `spotify::SEARCH_LIMIT`.
 const QUEUE_UPCOMING_LIMIT: usize = 19;
+const RADIO_REFILL_MAX_ATTEMPTS: usize = 5;
 const QUEUE_HISTORY_LIMIT: usize = 100;
 
 /// Where the local playback queue came from; decides display length, shuffle, and sync handling.
@@ -276,6 +277,8 @@ pub struct AppState {
     pub now_playing: Option<NowPlaying>,
     pub queue_context: QueueContext,
     radio_fetch_in_flight: bool,
+    tried_radio_seeds: HashSet<String>,
+    radio_refill_attempts: usize,
     pub shuffle: bool,
     pub volume: u8,
     pub liked_track_ids: HashSet<String>,
@@ -322,6 +325,8 @@ impl AppState {
             now_playing: None,
             queue_context: QueueContext::None,
             radio_fetch_in_flight: false,
+            tried_radio_seeds: HashSet::new(),
+            radio_refill_attempts: 0,
             shuffle: false,
             volume: DEFAULT_VOLUME,
             liked_track_ids: HashSet::new(),
@@ -629,17 +634,36 @@ impl AppState {
                 status,
             } => {
                 let clamped = position.min(track.duration);
-                if let Some(idx) = self.queue.tracks().iter().position(|t| t.id == track.id) {
-                    let tracks = self.queue.tracks().to_vec();
-                    self.queue.set_tracks(tracks, idx);
-                    self.sync_upcoming_from_queue();
-                } else if self.queue_context != QueueContext::None && self.jam_session.is_none() {
+                let authoritative =
+                    self.queue_context != QueueContext::None && self.jam_session.is_none();
+                let matched_idx = if authoritative {
+                    self.queue.current_index().and_then(|cur| {
+                        [cur, cur + 1].into_iter().find(|&idx| {
+                            self.queue
+                                .tracks()
+                                .get(idx)
+                                .is_some_and(|t| t.id == track.id)
+                        })
+                    })
+                } else {
+                    self.queue.tracks().iter().position(|t| t.id == track.id)
+                };
+                if let Some(idx) = matched_idx {
+                    if self.queue.current_index() != Some(idx) {
+                        let tracks = self.queue.tracks().to_vec();
+                        self.queue.set_tracks(tracks, idx);
+                        self.sync_upcoming_from_queue();
+                        self.radio_refill_attempts = 0;
+                    }
+                } else if authoritative {
                     return self.handle_foreign_track_sync(&track, clamped, status);
                 } else {
                     let had_local_queue = self.queue.len() > 1;
                     self.queue.set_tracks(vec![track.clone()], 0);
                     self.queue_context = QueueContext::None;
                     self.shuffle = false;
+                    self.tried_radio_seeds.clear();
+                    self.radio_refill_attempts = 0;
                     if had_local_queue {
                         self.upcoming_queue.clear();
                         self.selected_queue_track = 0;
@@ -653,7 +677,9 @@ impl AppState {
                     position: clamped,
                 });
                 self.status_message = None;
-                self.maybe_fetch_cover_art()
+                let mut cmds = self.maybe_fetch_cover_art();
+                self.maybe_refill_radio_queue(&mut cmds);
+                cmds
             }
             AppEvent::TrackEnded => self.advance_after_track_end(),
             AppEvent::QueueUpdated(mut tracks) => {
@@ -671,29 +697,37 @@ impl AppState {
             }
             AppEvent::RadioTracksLoaded(tracks) => {
                 self.radio_fetch_in_flight = false;
-                if self.queue_context != QueueContext::Radio || tracks.is_empty() {
+                if self.queue_context != QueueContext::Radio {
                     return Vec::new();
                 }
-                let mut full = self.queue.tracks().to_vec();
-                if full.is_empty()
-                    && let Some(np) = &self.now_playing
-                {
-                    full.push(np.track.clone());
-                }
-                let mut seen: HashSet<String> =
-                    full.iter().map(|t| t.id.as_str().to_string()).collect();
-                for t in tracks {
-                    if seen.insert(t.id.as_str().to_string()) {
-                        full.push(t);
+                if !tracks.is_empty() {
+                    let mut full = self.queue.tracks().to_vec();
+                    if full.is_empty()
+                        && let Some(np) = &self.now_playing
+                    {
+                        full.push(np.track.clone());
                     }
+                    let mut seen: HashSet<String> =
+                        full.iter().map(|t| t.id.as_str().to_string()).collect();
+                    for t in tracks {
+                        if seen.insert(t.id.as_str().to_string()) {
+                            full.push(t);
+                        }
+                    }
+                    let cur = self.queue.current_index().unwrap_or(0);
+                    self.queue.set_tracks(full, cur);
+                    let prev_selected = self.selected_queue_track;
+                    self.sync_upcoming_from_queue();
+                    let display_len = self.queue_display_tracks().len();
+                    self.selected_queue_track = prev_selected.min(display_len.saturating_sub(1));
                 }
-                let cur = self.queue.current_index().unwrap_or(0);
-                self.queue.set_tracks(full, cur);
-                let prev_selected = self.selected_queue_track;
-                self.sync_upcoming_from_queue();
-                let display_len = self.queue_display_tracks().len();
-                self.selected_queue_track = prev_selected.min(display_len.saturating_sub(1));
-                Vec::new()
+                if self.upcoming_queue.len() >= QUEUE_UPCOMING_LIMIT {
+                    self.radio_refill_attempts = 0;
+                    return Vec::new();
+                }
+                let mut cmds = Vec::new();
+                self.maybe_refill_radio_queue(&mut cmds);
+                cmds
             }
             AppEvent::VolumeChanged(volume) => {
                 self.volume = volume.min(100);
@@ -1204,6 +1238,7 @@ impl AppState {
                         let tracks = self.queue.tracks().to_vec();
                         let mut cmds = self.play_queue(tracks, target_idx);
                         self.sync_upcoming_from_queue();
+                        self.radio_refill_attempts = 0;
                         self.maybe_refill_radio_queue(&mut cmds);
                         return cmds;
                     }
@@ -1211,6 +1246,7 @@ impl AppState {
                 let remaining = self.upcoming_queue[up_idx..].to_vec();
                 let mut cmds = self.play_queue(remaining, 0);
                 self.sync_upcoming_from_queue();
+                self.radio_refill_attempts = 0;
                 self.maybe_refill_radio_queue(&mut cmds);
                 return cmds;
             }
@@ -1235,6 +1271,9 @@ impl AppState {
                     self.active_view = View::Queue;
                     self.queue_context = QueueContext::Radio;
                     self.shuffle = false;
+                    self.tried_radio_seeds.clear();
+                    self.tried_radio_seeds.insert(track.id.as_str().to_string());
+                    self.radio_refill_attempts = 1;
                     self.radio_fetch_in_flight = true;
                     let mut cmds = self.start_playing_track(track.clone());
                     cmds.push(Command::FetchTrackRadio(track));
@@ -1280,6 +1319,7 @@ impl AppState {
     fn handle_next_track(&mut self) -> Vec<Command> {
         if let Some(track) = self.queue.next_track().cloned() {
             self.sync_upcoming_from_queue();
+            self.radio_refill_attempts = 0;
             let mut cmds = self.start_playing_track(track);
             self.maybe_refill_radio_queue(&mut cmds);
             return cmds;
@@ -1293,6 +1333,7 @@ impl AppState {
     fn advance_after_track_end(&mut self) -> Vec<Command> {
         if let Some(track) = self.queue.next_track().cloned() {
             self.sync_upcoming_from_queue();
+            self.radio_refill_attempts = 0;
             let mut cmds = self.start_playing_track(track);
             self.maybe_refill_radio_queue(&mut cmds);
             return cmds;
@@ -1340,6 +1381,8 @@ impl AppState {
         };
         self.shuffle = false;
         self.radio_fetch_in_flight = false;
+        self.tried_radio_seeds.clear();
+        self.radio_refill_attempts = 0;
         let cmds = self.play_queue(tracks, start_index);
         self.sync_upcoming_from_queue();
         cmds
@@ -1372,18 +1415,35 @@ impl AppState {
         Vec::new()
     }
 
+    fn pick_radio_seed(&self) -> Option<Track> {
+        if let Some(seed) = self
+            .queue
+            .tracks()
+            .iter()
+            .rev()
+            .find(|t| !self.tried_radio_seeds.contains(t.id.as_str()))
+        {
+            return Some(seed.clone());
+        }
+        if self.queue.tracks().is_empty()
+            && let Some(np) = &self.now_playing
+            && !self.tried_radio_seeds.contains(np.track.id.as_str())
+        {
+            return Some(np.track.clone());
+        }
+        None
+    }
+
     fn maybe_refill_radio_queue(&mut self, cmds: &mut Vec<Command>) {
         if self.queue_context == QueueContext::Radio
             && !self.radio_fetch_in_flight
             && self.upcoming_queue.len() < QUEUE_UPCOMING_LIMIT
-            && let Some(seed) = self
-                .queue
-                .tracks()
-                .last()
-                .cloned()
-                .or_else(|| self.now_playing.as_ref().map(|np| np.track.clone()))
+            && self.radio_refill_attempts < RADIO_REFILL_MAX_ATTEMPTS
+            && let Some(seed) = self.pick_radio_seed()
         {
+            self.tried_radio_seeds.insert(seed.id.as_str().to_string());
             self.radio_fetch_in_flight = true;
+            self.radio_refill_attempts += 1;
             cmds.push(Command::FetchTrackRadio(seed));
         }
     }
@@ -1425,6 +1485,10 @@ impl AppState {
         {
             let kept = self.queue.tracks()[cur - QUEUE_HISTORY_LIMIT..].to_vec();
             self.queue.set_tracks(kept, QUEUE_HISTORY_LIMIT);
+            let kept_ids: HashSet<&str> =
+                self.queue.tracks().iter().map(|t| t.id.as_str()).collect();
+            self.tried_radio_seeds
+                .retain(|id| kept_ids.contains(id.as_str()));
         }
         self.upcoming_queue = match self.queue.current_index() {
             Some(idx) => self.queue.tracks().get(idx + 1..).unwrap_or(&[]).to_vec(),
@@ -2014,25 +2078,25 @@ mod tests {
         assert!(state.upcoming_queue.is_empty());
 
         // Empty QueueUpdated from Soloist must not wipe upcoming_queue once populated.
-        state.handle_event(AppEvent::RadioTracksLoaded(vec![r1.clone(), r2.clone()]));
+        // Partial RadioTracksLoaded (< 19 upcoming) immediately chains a refill for r2.
+        assert_eq!(
+            state.handle_event(AppEvent::RadioTracksLoaded(vec![r1.clone(), r2.clone()])),
+            vec![Command::FetchTrackRadio(r2.clone())]
+        );
         assert_eq!(state.upcoming_queue, vec![r1.clone(), r2.clone()]);
 
         state.handle_event(AppEvent::QueueUpdated(Vec::new()));
         assert_eq!(state.upcoming_queue, vec![r1.clone(), r2.clone()]);
 
-        // NextTrack / TrackEnded advance and update upcoming_queue live,
-        // triggering a single background refill while below threshold.
+        // While refill is in flight, NextTrack / TrackEnded advance and update upcoming_queue
+        // live without emitting a duplicate FetchTrackRadio.
         assert_eq!(
             state.handle_action(Action::NextTrack),
-            vec![
-                Command::PlayTrack(r1.clone()),
-                Command::FetchTrackRadio(r2.clone()),
-            ]
+            vec![Command::PlayTrack(r1.clone())]
         );
         assert_eq!(state.now_playing.as_ref().unwrap().track, r1);
         assert_eq!(state.upcoming_queue, vec![r2.clone()]);
 
-        // While refill is in flight, TrackEnded does not emit a duplicate FetchTrackRadio.
         assert_eq!(
             state.handle_event(AppEvent::TrackEnded),
             vec![Command::PlayTrack(r2.clone())]
@@ -2086,47 +2150,44 @@ mod tests {
             },
         });
         state.handle_action(Action::Select);
-        state.handle_event(AppEvent::RadioTracksLoaded(vec![r1.clone(), r2.clone()]));
-
-        // Advance to r1 -> emits FetchTrackRadio(r2).
-        let cmds = state.handle_action(Action::NextTrack);
         assert_eq!(
-            cmds,
-            vec![
-                Command::PlayTrack(r1.clone()),
-                Command::FetchTrackRadio(r2.clone()),
-            ]
+            state.handle_event(AppEvent::RadioTracksLoaded(vec![r1.clone(), r2.clone()])),
+            vec![Command::FetchTrackRadio(r2.clone())]
         );
+
+        // Advance to r1 while r2 refill is already in flight.
+        let cmds = state.handle_action(Action::NextTrack);
+        assert_eq!(cmds, vec![Command::PlayTrack(r1.clone())]);
         // Move cursor to row 1 (r2, after the now-playing r1) before refill arrives.
         state.selected_queue_track = 1;
 
-        // Refill includes duplicates (seed, r1, r2) plus new track r3.
-        state.handle_event(AppEvent::RadioTracksLoaded(vec![
-            seed,
-            r1.clone(),
-            r2.clone(),
-            r3.clone(),
-        ]));
+        // Refill includes duplicates (seed, r1, r2) plus new track r3, then chains r3.
+        assert_eq!(
+            state.handle_event(AppEvent::RadioTracksLoaded(vec![
+                seed,
+                r1.clone(),
+                r2.clone(),
+                r3.clone(),
+            ])),
+            vec![Command::FetchTrackRadio(r3.clone())]
+        );
         assert_eq!(state.now_playing.as_ref().unwrap().track, r1);
         assert_eq!(state.queue.current_index(), Some(1));
         assert_eq!(state.upcoming_queue, vec![r2.clone(), r3.clone()]);
         assert_eq!(state.selected_queue_track, 1);
 
-        // Selecting r2 in Queue advances and triggers another refill seeded by r3.
+        // Selecting r2 in Queue advances while r3 refill is in flight.
         let queue_cmds = state.handle_action(Action::Select);
-        assert_eq!(
-            queue_cmds,
-            vec![
-                Command::PlayTrack(r2.clone()),
-                Command::FetchTrackRadio(r3.clone()),
-            ]
-        );
+        assert_eq!(queue_cmds, vec![Command::PlayTrack(r2.clone())]);
 
-        // Failed radio fetch (empty vec) resets in-flight flag so TrackEnded can retry.
-        state.handle_event(AppEvent::RadioTracksLoaded(Vec::new()));
+        // Failed radio fetch (empty vec) rotates to the remaining untried seed (r1).
+        assert_eq!(
+            state.handle_event(AppEvent::RadioTracksLoaded(Vec::new())),
+            vec![Command::FetchTrackRadio(r1)]
+        );
         assert_eq!(
             state.handle_event(AppEvent::TrackEnded),
-            vec![Command::PlayTrack(r3.clone()), Command::FetchTrackRadio(r3)]
+            vec![Command::PlayTrack(r3)]
         );
     }
 
@@ -3205,19 +3266,27 @@ mod tests {
     fn foreign_sync_in_radio_advances_and_refills() {
         let mut state = AppState::new();
         let seed = make_track("seed", "Seed", 100);
-        let r1 = make_track("r1", "Radio One", 100);
-        let r2 = make_track("r2", "Radio Two", 100);
+        let radio: Vec<Track> = (1..=QUEUE_UPCOMING_LIMIT)
+            .map(|i| make_track(&format!("r{i}"), &format!("Radio {i}"), 100))
+            .collect();
         play_radio(&mut state, &seed);
-        state.handle_event(AppEvent::RadioTracksLoaded(vec![r1.clone(), r2.clone()]));
+        assert!(
+            state
+                .handle_event(AppEvent::RadioTracksLoaded(radio.clone()))
+                .is_empty()
+        );
 
         let cmds = state.handle_event(foreign_sync(make_track("x", "Soloist Pick", 100)));
 
         assert_eq!(
             cmds,
-            vec![Command::PlayTrack(r1), Command::FetchTrackRadio(r2)]
+            vec![
+                Command::PlayTrack(radio[0].clone()),
+                Command::FetchTrackRadio(radio.last().unwrap().clone()),
+            ]
         );
         assert_eq!(state.queue_context, QueueContext::Radio);
-        assert_eq!(state.queue.len(), 3);
+        assert_eq!(state.queue.len(), QUEUE_UPCOMING_LIMIT + 1);
     }
 
     #[test]
@@ -3560,5 +3629,187 @@ mod tests {
 
         assert!(state.handle_action(Action::ToggleRetroArt).is_empty());
         assert!(!state.retro_art);
+    }
+
+    #[test]
+    fn partial_initial_radio_chains_refills_until_twenty_displayed_tracks() {
+        let mut state = AppState::new();
+        let seed = make_track("seed", "Seed", 100);
+        play_radio(&mut state, &seed);
+
+        let batch1: Vec<Track> = (1..=6)
+            .map(|i| make_track(&format!("r{i}"), &format!("Radio {i}"), 100))
+            .collect();
+        let cmds = state.handle_event(AppEvent::RadioTracksLoaded(batch1.clone()));
+        assert_eq!(state.queue_display_tracks().len(), 7);
+        assert_eq!(cmds, vec![Command::FetchTrackRadio(batch1[5].clone())]);
+
+        let batch2: Vec<Track> = (7..=19)
+            .map(|i| make_track(&format!("r{i}"), &format!("Radio {i}"), 100))
+            .collect();
+        let cmds = state.handle_event(AppEvent::RadioTracksLoaded(batch2));
+        assert!(cmds.is_empty());
+        assert_eq!(state.upcoming_queue.len(), QUEUE_UPCOMING_LIMIT);
+        assert_eq!(state.queue_display_tracks().len(), 20);
+    }
+
+    #[test]
+    fn radio_refill_rotates_to_untried_seed_on_duplicates_or_empty() {
+        let mut state = AppState::new();
+        let seed = make_track("seed", "Seed", 100);
+        let r1 = make_track("r1", "Radio 1", 100);
+        let r2 = make_track("r2", "Radio 2", 100);
+        let r3 = make_track("r3", "Radio 3", 100);
+        play_radio(&mut state, &seed);
+
+        let cmds = state.handle_event(AppEvent::RadioTracksLoaded(vec![
+            r1.clone(),
+            r2.clone(),
+            r3.clone(),
+        ]));
+        assert_eq!(cmds, vec![Command::FetchTrackRadio(r3.clone())]);
+
+        // Duplicate-only response must rotate to r2 instead of retrying r3.
+        let cmds = state.handle_event(AppEvent::RadioTracksLoaded(vec![
+            seed,
+            r1.clone(),
+            r2.clone(),
+            r3,
+        ]));
+        assert_eq!(cmds, vec![Command::FetchTrackRadio(r2)]);
+
+        // Empty response rotates again to r1.
+        let cmds = state.handle_event(AppEvent::RadioTracksLoaded(Vec::new()));
+        assert_eq!(cmds, vec![Command::FetchTrackRadio(r1)]);
+    }
+
+    #[test]
+    fn radio_refill_caps_consecutive_attempts_and_resets_on_track_advance() {
+        let mut state = AppState::new();
+        let seed = make_track("seed", "Seed", 100);
+        play_radio(&mut state, &seed);
+
+        let batch: Vec<Track> = (1..=6)
+            .map(|i| make_track(&format!("r{i}"), &format!("Radio {i}"), 100))
+            .collect();
+        // Attempt 1 was initial play_radio; batch load triggers attempt 2 (r6).
+        let cmds = state.handle_event(AppEvent::RadioTracksLoaded(batch.clone()));
+        assert_eq!(cmds, vec![Command::FetchTrackRadio(batch[5].clone())]);
+
+        // Attempts 3..=5 rotate through r5, r4, r3.
+        assert_eq!(
+            state.handle_event(AppEvent::RadioTracksLoaded(Vec::new())),
+            vec![Command::FetchTrackRadio(batch[4].clone())]
+        );
+        assert_eq!(
+            state.handle_event(AppEvent::RadioTracksLoaded(Vec::new())),
+            vec![Command::FetchTrackRadio(batch[3].clone())]
+        );
+        assert_eq!(
+            state.handle_event(AppEvent::RadioTracksLoaded(Vec::new())),
+            vec![Command::FetchTrackRadio(batch[2].clone())]
+        );
+
+        // Attempt 5 completed with empty response -> cap reached, stops fetching.
+        assert!(
+            state
+                .handle_event(AppEvent::RadioTracksLoaded(Vec::new()))
+                .is_empty()
+        );
+
+        // Advancing to the next track resets the budget and resumes with untried r2.
+        assert_eq!(
+            state.handle_action(Action::NextTrack),
+            vec![
+                Command::PlayTrack(batch[0].clone()),
+                Command::FetchTrackRadio(batch[1].clone()),
+            ]
+        );
+    }
+
+    #[test]
+    fn track_synced_in_radio_triggers_refill_when_below_limit() {
+        let mut state = AppState::new();
+        let seed = make_track("seed", "Seed", 100);
+        let radio: Vec<Track> = (1..=QUEUE_UPCOMING_LIMIT)
+            .map(|i| make_track(&format!("r{i}"), &format!("Radio {i}"), 100))
+            .collect();
+        play_radio(&mut state, &seed);
+        assert!(
+            state
+                .handle_event(AppEvent::RadioTracksLoaded(radio.clone()))
+                .is_empty()
+        );
+        assert_eq!(state.upcoming_queue.len(), QUEUE_UPCOMING_LIMIT);
+
+        let cmds = state.handle_event(AppEvent::TrackSynced {
+            track: radio[0].clone(),
+            position: Duration::ZERO,
+            status: PlaybackStatus::Playing,
+        });
+        assert_eq!(state.queue.current_index(), Some(1));
+        assert_eq!(state.upcoming_queue.len(), QUEUE_UPCOMING_LIMIT - 1);
+        assert_eq!(
+            cmds,
+            vec![Command::FetchTrackRadio(radio.last().unwrap().clone())]
+        );
+    }
+
+    #[test]
+    fn authoritative_radio_ignores_soloist_autoplay_jump_to_later_queued_track() {
+        let mut state = AppState::new();
+        let seed = make_track("seed", "Seed", 100);
+        let radio: Vec<Track> = (1..=19)
+            .map(|i| make_track(&format!("r{i}"), &format!("Radio {i}"), 100))
+            .collect();
+        play_radio(&mut state, &seed);
+        state.handle_event(AppEvent::RadioTracksLoaded(radio.clone()));
+        assert_eq!(state.queue.len(), 20);
+        assert_eq!(state.queue.current_index(), Some(0));
+
+        // Soloist autoplays r15 (index 15), which happens to exist later in the Radio queue.
+        let cmds = state.handle_event(AppEvent::TrackSynced {
+            track: radio[14].clone(),
+            position: Duration::ZERO,
+            status: PlaybackStatus::Playing,
+        });
+        assert_eq!(state.queue.current_index(), Some(1));
+        assert_eq!(
+            state.now_playing.as_ref().map(|np| &np.track),
+            Some(&radio[0])
+        );
+        assert_eq!(cmds.first(), Some(&Command::PlayTrack(radio[0].clone())));
+        assert_eq!(state.upcoming_queue, radio[1..].to_vec());
+    }
+
+    #[test]
+    fn authoritative_radio_ignores_soloist_autoplay_jump_to_history_track() {
+        let mut state = AppState::new();
+        let seed = make_track("seed", "Seed", 100);
+        let radio: Vec<Track> = (1..=5)
+            .map(|i| make_track(&format!("r{i}"), &format!("Radio {i}"), 100))
+            .collect();
+        play_radio(&mut state, &seed);
+        state.handle_event(AppEvent::RadioTracksLoaded(radio.clone()));
+        state.handle_action(Action::NextTrack);
+        state.handle_action(Action::NextTrack);
+        assert_eq!(state.queue.current_index(), Some(2));
+        assert_eq!(
+            state.now_playing.as_ref().map(|np| &np.track),
+            Some(&radio[1])
+        );
+
+        // Soloist autoplays seed (index 0), which is already in played history.
+        let cmds = state.handle_event(AppEvent::TrackSynced {
+            track: seed,
+            position: Duration::ZERO,
+            status: PlaybackStatus::Playing,
+        });
+        assert_eq!(state.queue.current_index(), Some(3));
+        assert_eq!(
+            state.now_playing.as_ref().map(|np| &np.track),
+            Some(&radio[2])
+        );
+        assert_eq!(cmds.first(), Some(&Command::PlayTrack(radio[2].clone())));
     }
 }
